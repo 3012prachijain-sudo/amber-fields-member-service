@@ -27,13 +27,17 @@ curl -i -X POST http://127.0.0.1:8000/sessions \
 
 The response sets an HttpOnly, SameSite=Strict cookie. Use its cookie jar with `GET /worklist?care_manager=Brooks%20T.` or `GET /members/{opaque-record-id}`. Member source IDs are returned in response bodies, never placed in URLs or service logs. `POST /outcomes` accepts `record_id` and a controlled `outcome` value in the JSON body plus an `Idempotency-Key` header. The API rejects attempts to record contact for blocked members. `POST /admin/ingest`, `GET /admin/status`, `GET /admin/identity-candidates`, and the minimal `GET /admin` view are tenant-scoped. `/healthz` and `/readyz` do not require a session.
 
-Run tests with `python -m unittest discover -s tests -v`. Build/run with Docker using `docker build -t amber-fields .` and `docker run --rm -p 8000:8000 -e TENANT_TOKENS='{"amber-fields-demo":"replace-with-a-local-secret"}' -v amber-data:/data amber-fields`.
+Run tests with `python -m unittest discover -s tests -v`. For local development, SQLite remains the default. Build/run with Docker using `docker build -t amber-fields .`; the deployment image requires `DATABASE_URL` and `TENANT_TOKENS`.
 
 ## Render deployment
 
-`render.yaml` defines a Docker web service listening on port 8000, with `/healthz` as its health check and a 1 GB persistent disk mounted at `/data`. The disk requires a paid Render service plan; review the current price and approve charges in Render before creating the service. Without that disk, the SQLite database is ephemeral and data will not survive service replacement or restart.
+`render.yaml` defines a Docker web service on Render's free web plan, listening on port 8000 with `/healthz` as its health check and no disk. It requires a hosted Neon Postgres database: set `DATABASE_URL` from Neon directly in Render's secret environment-variable prompt. Use Neon’s pooled connection string and keep it private. `REQUIRE_DATABASE_URL=1` prevents the deployed app from silently falling back to ephemeral SQLite. Neon free-tier capacity, availability, and any payment-card requirement are controlled by Neon and can change; confirm them during account setup.
 
-The Blueprint sets `DATABASE_PATH=/data/amber-fields.sqlite3`, `COOKIE_SECURE=1`, and `PORT=8000`. `TENANT_TOKENS` is deliberately `sync: false`; enter a JSON object in Render's secret environment-variable prompt, for example `{"amber-fields-demo":"<long-random-secret>"}`. Do not put a real token in this repository. For reviewer access, provide the deployed base URL, tenant ID, and a dedicated demo token via the assessment's private submission only, never in a public issue or commit.
+The Blueprint sets `COOKIE_SECURE=1` and `PORT=8000`. `DATABASE_URL` and `TENANT_TOKENS` are deliberately `sync: false`; enter them directly in provider dashboards and never put real credentials in this repository. For reviewer access, provide the deployed base URL, tenant ID, and a dedicated demo token via the assessment's private submission only, never in a public issue or commit. Render's free web service can spin down when idle; member records and outcomes remain in Neon and are not tied to the service filesystem.
+
+The local SQLite backend is retained for the existing unit tests and development only. PostgreSQL transactions use a tenant-scoped idempotency-key lock and lock the member row while checking contactability and writing an outcome, so concurrent retries and concurrent opt-out updates are serialized.
+
+The workspace `.vscode/mcp.json` connects VS Code to Neon's hosted MCP server over HTTP; it contains no API key. Enable the server and complete Neon OAuth in the browser, then reload the editor/agent session to expose its tools. When using Neon tools, specify the intended organization, project, and branch explicitly.
 
 ## Rules, assumptions, and data issues
 

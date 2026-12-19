@@ -6,7 +6,7 @@ import unittest
 
 from app.ingest import ingest_directory
 from app.merge import find_identity_candidates, is_contactable, normalize_opt_out, priority_key, row_to_member, upsert_member
-from app.storage import connect, initialize, transaction
+from app.storage import connect, initialize, lock_outcome_idempotency_key, transaction
 
 
 class MergeTests(unittest.TestCase):
@@ -64,6 +64,17 @@ class MergeTests(unittest.TestCase):
             self.assertEqual(upsert_member(conn, "tenant-b", self.member(), "2026-12-10"), "inserted")
         with connect() as conn:
             self.assertEqual(conn.execute("SELECT count(*) FROM members").fetchone()[0], 2)
+
+    def test_outcome_idempotency_locks_are_tenant_scoped_and_repeatable(self):
+        with transaction() as conn:
+            lock_outcome_idempotency_key(conn, "tenant-a", "same-key")
+            lock_outcome_idempotency_key(conn, "tenant-a", "same-key")
+            lock_outcome_idempotency_key(conn, "tenant-b", "same-key")
+        with connect() as conn:
+            self.assertEqual(
+                conn.execute("SELECT count(*) FROM outcome_idempotency_locks").fetchone()[0],
+                2,
+            )
 
     def test_newest_event_wins_and_restrictive_safety_flags_are_sticky(self):
         with transaction() as conn:

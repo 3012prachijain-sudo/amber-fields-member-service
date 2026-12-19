@@ -69,9 +69,10 @@ def ingest_directory(data_dir: str | Path, tenant_id: str) -> dict:
             raw_id = "|".join(claim[field] for field in required)
             claim_id = hashlib.sha256(raw_id.encode("utf-8")).hexdigest()
             conn.execute(
-                """INSERT OR IGNORE INTO claims
+                """INSERT INTO claims
                     (tenant_id, claim_id, source_member_id, code, service_date, received_date, note)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (tenant_id, claim_id) DO NOTHING""",
                 (
                     tenant_id, claim_id, claim["mbr_id"], claim["code"],
                     claim["service_date"], claim["received_date"], claim.get("note"),

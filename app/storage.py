@@ -8,7 +8,6 @@ from pathlib import Path
 
 
 SCHEMA = """
-PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS members (
     tenant_id TEXT NOT NULL,
     record_id TEXT NOT NULL,
@@ -91,6 +90,11 @@ CREATE TABLE IF NOT EXISTS app_sessions (
     created_at INTEGER NOT NULL,
     last_seen_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS outcome_idempotency_locks (
+    tenant_id TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, idempotency_key)
+);
 CREATE TABLE IF NOT EXISTS claims (
     tenant_id TEXT NOT NULL,
     claim_id TEXT NOT NULL,
@@ -104,11 +108,70 @@ CREATE TABLE IF NOT EXISTS claims (
 """
 
 
+class HybridRow(dict):
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            key = tuple(self.keys())[key]
+        return super().__getitem__(key)
+
+
+def _hybrid_row_factory(cursor):
+    columns = [column.name for column in cursor.description or ()]
+
+    def make_row(values):
+        return HybridRow(zip(columns, values))
+
+    return make_row
+
+
+class PostgresConnection:
+    def __init__(self, connection):
+        self._connection = connection
+
+    def execute(self, statement, parameters=()):
+        return self._connection.execute(statement.replace("?", "%s"), parameters)
+
+    def commit(self):
+        self._connection.commit()
+
+    def rollback(self):
+        self._connection.rollback()
+
+    def close(self):
+        self._connection.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        return self._connection.__exit__(exc_type, exc_value, traceback)
+
+
+def uses_postgres() -> bool:
+    return bool(os.getenv("DATABASE_URL", "").strip())
+
+
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
-def connect() -> sqlite3.Connection:
+def connect() -> sqlite3.Connection | PostgresConnection:
+    database_url = os.getenv("DATABASE_URL", "").strip()
+    if database_url:
+        if not database_url.startswith(("postgres://", "postgresql://")):
+            raise RuntimeError("DATABASE_URL must be a PostgreSQL connection URL")
+        import psycopg
+
+        connection = psycopg.connect(
+            database_url,
+            autocommit=True,
+            connect_timeout=10,
+            row_factory=_hybrid_row_factory,
+        )
+        return PostgresConnection(connection)
+    if os.getenv("REQUIRE_DATABASE_URL", "").casefold() in {"1", "true", "yes"}:
+        raise RuntimeError("DATABASE_URL is required")
+
     db_path = Path(os.getenv("DATABASE_PATH", "/tmp/amber-fields.sqlite3"))
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(db_path, timeout=15, isolation_level=None)
@@ -121,8 +184,20 @@ def connect() -> sqlite3.Connection:
 
 def initialize() -> None:
     with connect() as conn:
-        conn.executescript(SCHEMA)
-        columns = {row["name"] for row in conn.execute("PRAGMA table_info(members)")}
+        if uses_postgres():
+            for statement in SCHEMA.split(";"):
+                if statement.strip():
+                    conn.execute(statement)
+            columns = {
+                row["column_name"]
+                for row in conn.execute(
+                    """SELECT column_name FROM information_schema.columns
+                        WHERE table_schema=current_schema() AND table_name='members'"""
+                )
+            }
+        else:
+            conn.executescript(SCHEMA)
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(members)")}
         if "hard_deleted" not in columns:
             conn.execute("ALTER TABLE members ADD COLUMN hard_deleted INTEGER NOT NULL DEFAULT 0")
 
@@ -131,7 +206,7 @@ def initialize() -> None:
 def transaction():
     conn = connect()
     try:
-        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("BEGIN" if uses_postgres() else "BEGIN IMMEDIATE")
         yield conn
         conn.commit()
     except Exception:
@@ -139,6 +214,19 @@ def transaction():
         raise
     finally:
         conn.close()
+
+
+def lock_outcome_idempotency_key(conn, tenant_id: str, idempotency_key: str) -> None:
+    conn.execute(
+        """INSERT INTO outcome_idempotency_locks (tenant_id, idempotency_key)
+            VALUES (?, ?) ON CONFLICT (tenant_id, idempotency_key) DO NOTHING""",
+        (tenant_id, idempotency_key),
+    )
+    statement = """SELECT idempotency_key FROM outcome_idempotency_locks
+        WHERE tenant_id=? AND idempotency_key=?"""
+    if uses_postgres():
+        statement += " FOR UPDATE"
+    conn.execute(statement, (tenant_id, idempotency_key)).fetchone()
 
 
 def parse_event_time(record: dict, snapshot_date: str | None) -> str | None:

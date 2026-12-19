@@ -15,7 +15,14 @@ from pydantic import BaseModel, Field
 
 from .ingest import ingest_directory
 from .merge import find_identity_candidates, is_contactable, priority_key, row_to_member
-from .storage import connect, initialize, transaction, utc_now
+from .storage import (
+    connect,
+    initialize,
+    lock_outcome_idempotency_key,
+    transaction,
+    utc_now,
+    uses_postgres,
+)
 
 
 SESSION_COOKIE = "af_session"
@@ -279,6 +286,7 @@ def create_outcome(
     error = None
     result = None
     with transaction() as conn:
+        lock_outcome_idempotency_key(conn, tenant_id, idempotency_key)
         existing_outcome = conn.execute(
             "SELECT * FROM contact_outcomes WHERE tenant_id=? AND idempotency_key=?",
             (tenant_id, idempotency_key),
@@ -294,10 +302,10 @@ def create_outcome(
                     "replayed": True,
                 }
         else:
-            row = conn.execute(
-                "SELECT * FROM members WHERE tenant_id=? AND record_id=?",
-                (tenant_id, payload.record_id),
-            ).fetchone()
+            member_query = "SELECT * FROM members WHERE tenant_id=? AND record_id=?"
+            if uses_postgres():
+                member_query += " FOR UPDATE"
+            row = conn.execute(member_query, (tenant_id, payload.record_id)).fetchone()
             if row is None:
                 error = (404, "member not found")
             elif not is_contactable(dict(row))[0]:
