@@ -29,8 +29,15 @@ The response sets an HttpOnly, SameSite=Strict cookie. Use its cookie jar with `
 
 Run tests with `python -m unittest discover -s tests -v`. Build/run with Docker using `docker build -t amber-fields .` and `docker run --rm -p 8000:8000 -e TENANT_TOKENS='{"amber-fields-demo":"replace-with-a-local-secret"}' -v amber-data:/data amber-fields`.
 
+## Render deployment
+
+`render.yaml` defines a Docker web service listening on port 8000, with `/healthz` as its health check and a 1 GB persistent disk mounted at `/data`. The disk requires a paid Render service plan; review the current price and approve charges in Render before creating the service. Without that disk, the SQLite database is ephemeral and data will not survive service replacement or restart.
+
+The Blueprint sets `DATABASE_PATH=/data/amber-fields.sqlite3`, `COOKIE_SECURE=1`, and `PORT=8000`. `TENANT_TOKENS` is deliberately `sync: false`; enter a JSON object in Render's secret environment-variable prompt, for example `{"amber-fields-demo":"<long-random-secret>"}`. Do not put a real token in this repository. For reviewer access, provide the deployed base URL, tenant ID, and a dedicated demo token via the assessment's private submission only, never in a public issue or commit.
+
 ## Rules, assumptions, and data issues
 
+- The assessment's literal ban on member identifiers in URLs conflicts with its required `GET /members/{id}` route. This service uses a random opaque service record UUID for that route, never the upstream `mbr_id`; the route therefore still contains an identifier, but source IDs are not placed in paths or service logs. The opaque ID is returned as `id` in authenticated response bodies and is needed for direct lookup.
 - Every row is keyed by `(tenant, source, mbr_id)` with an opaque service-generated record ID. This makes source replays idempotent and keeps member IDs out of paths. Available exports contain one source and have no full DOB or address, so name/nickname plus birth-year cannot safely prove identity. Two candidate groups match normalized name/nickname, surname, and birth year; both are exposed for review but not auto-merged. Phone values repeat across unrelated source IDs and are not an identity key.
 - Latest event timestamp wins. The exports lack a member event-time field, so the page `snapshot_date` is used as a coarse version. Changed records with tied, missing, or older timestamps are rejected/quarantined; no order is guessed. More restrictive opt-out/deceased values are merged monotonically and never cleared by a later feed.
 - If an upstream source later supplies an explicit `deleted`, `is_deleted`, or `hard_deleted` signal, it is retained as a sticky tombstone and excluded from calling; no deletion signal exists in the supplied export, so absence from a page never deletes a record.

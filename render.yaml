@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: amber-fields-member-service
+    runtime: docker
+    plan: starter
+    region: oregon
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /healthz
+    envVars:
+      - key: DATABASE_PATH
+        value: /data/amber-fields.sqlite3
+      - key: COOKIE_SECURE
+        value: "1"
+      - key: PORT
+        value: "8000"
+      - key: TENANT_TOKENS
+        sync: false
+    disk:
+      name: amber-fields-data
+      mountPath: /data
+      sizeGB: 1
