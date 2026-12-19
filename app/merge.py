@@ -1,6 +1,6 @@
 import json
 import unicodedata
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 from .storage import canonical_json, new_record_id, parse_event_time, utc_now
 
@@ -8,6 +8,7 @@ from .storage import canonical_json, new_record_id, parse_event_time, utc_now
 OPT_OUT_TRUE = {"y", "yes", "true", "1"}
 OPT_OUT_FALSE = {"n", "no", "false", "0"}
 GAPS = {"GSD", "EED"}
+TODAY_SNAPSHOT_DATE = date(2026, 12, 16)
 NICKNAMES = {
     "bill": "william", "billy": "william", "will": "william",
     "bob": "robert", "bobby": "robert",
@@ -108,6 +109,86 @@ def priority_key(row) -> tuple:
         row["last_contact_at"] or "",
         row["record_id"],
     )
+
+
+def gap_timing(
+    gaps: list[str],
+    snapshot_date: date = TODAY_SNAPSHOT_DATE,
+    end_dates: dict | None = None,
+) -> tuple[list[dict], list[str]]:
+    timings = []
+    data_quality_flags = set()
+    for gap in gaps:
+        if end_dates is None:
+            end_date = date(snapshot_date.year, 12, 31) if gap in GAPS else None
+            if end_date is None:
+                data_quality_flags.add(f"unknown_gap_end_date:{gap}")
+        else:
+            raw_end_date = end_dates.get(gap)
+            if not raw_end_date:
+                end_date = None
+                data_quality_flags.add(f"missing_gap_end_date:{gap}")
+            else:
+                try:
+                    end_date = date.fromisoformat(str(raw_end_date))
+                except ValueError:
+                    end_date = None
+                    data_quality_flags.add(f"invalid_gap_end_date:{gap}")
+
+        days_remaining = (end_date - snapshot_date).days if end_date else None
+        if days_remaining is not None and days_remaining < 0:
+            data_quality_flags.add(f"past_gap_end_date:{gap}")
+        timings.append({
+            "gap": gap,
+            "end_date": end_date.isoformat() if end_date else None,
+            "days_remaining": days_remaining,
+            "urgent": days_remaining is not None and 0 <= days_remaining <= 29,
+        })
+    return timings, sorted(data_quality_flags)
+
+
+def today_priority_key(row, snapshot_date: date = TODAY_SNAPSHOT_DATE) -> tuple:
+    gaps = json.loads(row["open_gaps"])
+    try:
+        source_payload = json.loads(row["source_payload"])
+    except (KeyError, TypeError, json.JSONDecodeError):
+        source_payload = {}
+    configured_end_dates = source_payload.get("gap_end_dates")
+    timings, _ = gap_timing(
+        gaps,
+        snapshot_date,
+        configured_end_dates if isinstance(configured_end_dates, dict) else None,
+    )
+    urgent_count = sum(timing["urgent"] for timing in timings)
+    return (
+        -(row["risk_tier"] or 0),
+        -len(gaps),
+        -urgent_count,
+        row["last_contact_at"] or "",
+        row["record_id"],
+    )
+
+
+def today_member_projection(row, snapshot_date: date = TODAY_SNAPSHOT_DATE) -> dict:
+    member = row_to_member(row)
+    gaps = member["open_gaps"]
+    try:
+        source_payload = json.loads(row["source_payload"])
+    except (KeyError, TypeError, json.JSONDecodeError):
+        source_payload = {}
+    configured_end_dates = source_payload.get("gap_end_dates")
+    gap_details, data_quality_flags = gap_timing(
+        gaps,
+        snapshot_date,
+        configured_end_dates if isinstance(configured_end_dates, dict) else None,
+    )
+    member.update({
+        "snapshot_date": snapshot_date.isoformat(),
+        "gap_timing": gap_details,
+        "urgent_gap_count": sum(gap["urgent"] for gap in gap_details),
+        "data_quality_flags": data_quality_flags,
+    })
+    return member
 
 
 def _validate(record: dict) -> None:

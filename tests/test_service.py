@@ -1,11 +1,24 @@
+from datetime import date
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import tempfile
 import unittest
 
 from app.ingest import ingest_directory
-from app.merge import find_identity_candidates, is_contactable, normalize_opt_out, priority_key, row_to_member, upsert_member
+from app.main import today
+from app.merge import (
+    TODAY_SNAPSHOT_DATE,
+    find_identity_candidates,
+    gap_timing,
+    is_contactable,
+    normalize_opt_out,
+    priority_key,
+    row_to_member,
+    today_member_projection,
+    upsert_member,
+)
 from app.storage import connect, initialize, lock_outcome_idempotency_key, transaction
 
 
@@ -132,6 +145,94 @@ class MergeTests(unittest.TestCase):
         ]
         ordered = sorted(candidates, key=priority_key)
         self.assertEqual([row["record_id"] for row in ordered], ["a", "b", "c"])
+
+    def test_gap_timing_uses_29_day_urgent_boundary(self):
+        timings, flags = gap_timing(
+            ["GSD", "EED"],
+            date(2026, 1, 1),
+            {"GSD": "2026-01-30", "EED": "2026-01-31"},
+        )
+        self.assertEqual([item["days_remaining"] for item in timings], [29, 30])
+        self.assertEqual([item["urgent"] for item in timings], [True, False])
+        self.assertEqual(flags, [])
+
+    def test_missing_and_past_end_dates_have_no_urgency_and_flag_quality(self):
+        timings, flags = gap_timing(
+            ["GSD", "EED"],
+            TODAY_SNAPSHOT_DATE,
+            {"GSD": "2026-12-15"},
+        )
+        self.assertEqual([item["urgent"] for item in timings], [False, False])
+        self.assertEqual(timings[0]["days_remaining"], -1)
+        self.assertEqual(timings[1]["days_remaining"], None)
+        self.assertEqual(
+            flags,
+            ["missing_gap_end_date:EED", "past_gap_end_date:GSD"],
+        )
+
+    def add_today_member(self, tenant_id, source_id, **changes):
+        record = self.member(mbr_id=source_id, **changes)
+        with transaction() as conn:
+            upsert_member(conn, tenant_id, record, "2026-12-16")
+
+    def get_today(self, tenant_id, care_manager="Manager A"):
+        request = SimpleNamespace(state=SimpleNamespace(session={"tenant_id": tenant_id}))
+        return today(request, care_manager)
+
+    def test_today_prioritizes_urgent_gaps_after_risk_and_gap_count(self):
+        self.add_today_member(
+            "tenant-a", "TODAY-RISK-WINS", risk_tier=4, open_gaps=["GSD"],
+            gap_end_dates={"GSD": "2027-01-15"},
+        )
+        self.add_today_member(
+            "tenant-a", "TODAY-GAP-COUNT-WINS", risk_tier=3,
+            gap_end_dates={"GSD": "2026-12-31", "EED": "2026-12-31"},
+        )
+        self.add_today_member(
+            "tenant-a", "TODAY-URGENT", risk_tier=3, open_gaps=["GSD"],
+            gap_end_dates={"GSD": "2026-12-31"}, last_contact_at="2026-12-15",
+        )
+        self.add_today_member(
+            "tenant-a", "TODAY-NOT-URGENT", risk_tier=3, open_gaps=["GSD"],
+            gap_end_dates={"GSD": "2027-01-15"}, last_contact_at="2026-01-01",
+        )
+        result = self.get_today("tenant-a")
+        self.assertEqual(result["snapshot_date"], "2026-12-16")
+        self.assertEqual(
+            [item["source_member_id"] for item in result["items"]],
+            ["TODAY-RISK-WINS", "TODAY-GAP-COUNT-WINS", "TODAY-URGENT", "TODAY-NOT-URGENT"],
+        )
+        self.assertEqual(result["items"][2]["gap_timing"][0]["days_remaining"], 15)
+        self.assertEqual(result["items"][2]["urgent_gap_count"], 1)
+        self.assertEqual(result["items"][3]["urgent_gap_count"], 0)
+
+    def test_today_uses_same_contact_exclusions(self):
+        self.add_today_member("tenant-a", "TODAY-OK")
+        self.add_today_member("tenant-a", "TODAY-OPT-OUT", outreach_opt_out="Y")
+        self.add_today_member("tenant-a", "TODAY-DECEASED", enrollment_status="deceased")
+        self.add_today_member("tenant-a", "TODAY-DELETED", hard_deleted=True)
+        self.add_today_member("tenant-a", "TODAY-NO-PHONE", phone=None)
+        result = self.get_today("tenant-a")
+        self.assertEqual([item["source_member_id"] for item in result["items"]], ["TODAY-OK"])
+
+    def test_today_is_tenant_scoped(self):
+        self.add_today_member("tenant-a", "TENANT-A-MEMBER")
+        self.add_today_member("tenant-b", "TENANT-B-MEMBER")
+        self.assertEqual(
+            [item["source_member_id"] for item in self.get_today("tenant-a")["items"]],
+            ["TENANT-A-MEMBER"],
+        )
+        self.assertEqual(
+            [item["source_member_id"] for item in self.get_today("tenant-b")["items"]],
+            ["TENANT-B-MEMBER"],
+        )
+
+    def test_today_caps_results_at_twenty(self):
+        for index in range(25):
+            self.add_today_member("tenant-a", f"TODAY-LIMIT-{index:02d}")
+        result = self.get_today("tenant-a")
+        self.assertEqual(result["count"], 20)
+        self.assertEqual(len(result["items"]), 20)
 
     def test_nickname_matches_are_review_candidates_not_automatic_merges(self):
         with transaction() as conn:

@@ -14,7 +14,15 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from .ingest import ingest_directory
-from .merge import find_identity_candidates, is_contactable, priority_key, row_to_member
+from .merge import (
+    TODAY_SNAPSHOT_DATE,
+    find_identity_candidates,
+    is_contactable,
+    priority_key,
+    row_to_member,
+    today_member_projection,
+    today_priority_key,
+)
 from .storage import (
     connect,
     initialize,
@@ -234,7 +242,7 @@ def get_member(record_id: str, request: Request):
     return row_to_member(row)
 
 
-def _contactable_rows(tenant_id: str, care_manager: str, limit: int):
+def _contactable_rows(tenant_id: str, care_manager: str, limit: int | None):
     with connect() as conn:
         rows = conn.execute(
             """SELECT * FROM members WHERE tenant_id=? AND care_manager=?
@@ -245,7 +253,7 @@ def _contactable_rows(tenant_id: str, care_manager: str, limit: int):
         ).fetchall()
     rows = [r for r in rows if is_contactable(dict(r))[0] and json.loads(r["open_gaps"])]
     rows.sort(key=priority_key)
-    return rows[:limit]
+    return rows[:limit] if limit is not None else rows
 
 
 @app.get("/members")
@@ -265,6 +273,28 @@ def worklist(request: Request, care_manager: str, limit: int = 50):
         "items": [row_to_member(row) for row in rows],
         "count": len(rows),
         "priority_order": ["risk_tier_desc", "open_gap_count_desc", "oldest_or_no_contact_first"],
+    }
+
+
+@app.get("/today")
+def today(request: Request, care_manager: str):
+    if not care_manager.strip() or len(care_manager) > 100:
+        raise HTTPException(status_code=400, detail="invalid worklist filters")
+    rows = _contactable_rows(_tenant(request), care_manager, None)
+    rows.sort(key=today_priority_key)
+    rows = rows[:20]
+    return {
+        "items": [today_member_projection(row) for row in rows],
+        "count": len(rows),
+        "snapshot_date": TODAY_SNAPSHOT_DATE.isoformat(),
+        "urgent_window_days": 29,
+        "priority_order": [
+            "risk_tier_desc",
+            "open_gap_count_desc",
+            "urgent_gap_count_desc",
+            "oldest_or_no_contact_first",
+            "record_id_asc",
+        ],
     }
 
 
